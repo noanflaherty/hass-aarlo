@@ -95,7 +95,7 @@ def _factor_label(factor: dict[str, Any]) -> str:
 def _login_error(last_error: str | None) -> str:
     """Turn a pyaarlo login error into a form error."""
     last_error = last_error or ""
-    if "rate limited" in last_error:
+    if any(err in last_error.lower() for err in ("rate limit", "too many requests", "too many unsuccessful")):
         return "rate_limited"
     if "login failed: 401" in last_error or "9015" in last_error:
         return "invalid_auth"
@@ -293,6 +293,8 @@ class AarloFlowHandler(config_entries.ConfigFlow, domain=COMPONENT_DOMAIN):
             if await self._login.choose_factor(self._factor["factorId"]) == LoginStep.AWAITING_CODE:
                 return await self.async_step_enter_code()
             _LOGGER.warning("unable to send a code: %s", self._login.last_error)
+            if _login_error(self._login.last_error) == "rate_limited":
+                return self.async_abort(reason="rate_limited")
             errors["base"] = "send_code_failed"
 
         selector = SelectSelector(
@@ -319,6 +321,9 @@ class AarloFlowHandler(config_entries.ConfigFlow, domain=COMPONENT_DOMAIN):
                 await self._async_close_login()
                 return self._async_finish_login()
             _LOGGER.warning("code not accepted: %s", self._login.last_error)
+            # Trying again makes Arlo's block last longer, so don't offer it.
+            if _login_error(self._login.last_error) == "rate_limited":
+                return self.async_abort(reason="rate_limited")
             if step != LoginStep.AWAITING_CODE:
                 return await self.async_step_choose_factor(error="code_failed")
             errors["base"] = "wrong_code"

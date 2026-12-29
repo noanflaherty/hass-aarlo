@@ -152,6 +152,23 @@ async def test_code_that_cannot_be_sent():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("script, code_sent", [
+    ({"codes": (LoginStep.FAILED,), "last_error": "login failed: finish failed: 400 - Too many requests"}, True),
+    ({"choose": LoginStep.FAILED,
+      "last_error": "login failed: start failed: 400 - Too many unsuccessful push attempts"}, False),
+])
+async def test_rate_limit_ends_the_flow(script, code_sent):
+    with use(make_login(**script)):
+        flow = make_flow()
+        await flow.async_step_user(USER_INPUT)
+        result = await flow.async_step_choose_factor({"factor_id": "fid-email"})
+        if code_sent:
+            result = await flow.async_step_enter_code({"code": "123456"})
+    assert result["type"] == "abort"
+    assert result["reason"] == "rate_limited"
+
+
+@pytest.mark.asyncio
 async def test_reauth_keeps_the_password_when_left_empty():
     flow = make_flow("reauth", CODE_ENTRY)
     with use(make_login()):
