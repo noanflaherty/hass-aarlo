@@ -32,6 +32,7 @@ from homeassistant.components.camera import (
     WebRTCSendMessage,
 )
 from homeassistant.components.ffmpeg import DATA_FFMPEG
+from homeassistant.components.stream.const import RECORDER_PROVIDER
 from homeassistant.const import (
     ATTR_ATTRIBUTION,
     ATTR_BATTERY_LEVEL,
@@ -827,6 +828,11 @@ class ArloCam(Camera):
                     # Stop this worker even when preloading is enabled. This
                     # changes the discarded stream, not saved camera options.
                     stream.dynamic_stream_settings.preload_stream = False
+                    # Stream.stop() drops its outputs without telling them, so
+                    # a camera.record in progress would never close its file.
+                    recorder = stream.outputs().get(RECORDER_PROVIDER)
+                    if recorder is not None:
+                        await stream.remove_provider(recorder)
                     await stream.stop()
                     if self.stream is stream:
                         self.stream = None

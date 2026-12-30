@@ -39,6 +39,7 @@ async def test_explicit_stop_discards_decoder_before_cloud_stop(camera):
 
     old = camera.stream = SimpleNamespace(
         stop=AsyncMock(side_effect=decoder_stop),
+        outputs=dict,
         dynamic_stream_settings=SimpleNamespace(preload_stream=False),
     )
     camera._camera.stop_activity = AsyncMock(side_effect=cloud_stop)
@@ -59,6 +60,7 @@ async def test_stop_without_decoder_still_stops_cloud(camera):
 async def test_decoder_stop_failure_still_attempts_cloud_stop(camera):
     old = camera.stream = SimpleNamespace(
         stop=AsyncMock(side_effect=RuntimeError("test")),
+        outputs=dict,
         dynamic_stream_settings=SimpleNamespace(preload_stream=False),
     )
     with pytest.raises(RuntimeError, match="test"):
@@ -77,6 +79,7 @@ async def test_reopen_waits_for_stop_and_gets_a_fresh_source(camera, monkeypatch
 
     old = camera.stream = SimpleNamespace(
         stop=AsyncMock(side_effect=decoder_stop),
+        outputs=dict,
         dynamic_stream_settings=SimpleNamespace(preload_stream=False),
     )
     new = SimpleNamespace(set_update_callback=MagicMock())
@@ -113,6 +116,7 @@ async def test_explicit_stop_terminates_a_preloaded_worker(camera):
     # Exercise HA's actual stop implementation: it otherwise keeps preloaded
     # workers running even after the integration discards the stream reference.
     old = camera.stream = SimpleNamespace(
+        outputs=dict,
         dynamic_stream_settings=SimpleNamespace(preload_stream=True),
         _stop=AsyncMock(),
     )
@@ -137,3 +141,27 @@ async def test_async_camera_stop_activity_service(camera, monkeypatch):
 
     camera.async_stop_activity.assert_awaited_once()
 
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_finishes_a_recording_first(camera):
+    # Stream.stop() forgets its outputs without cleaning them up. A recorder
+    # that is not removed first waits forever and never closes its file.
+    order = []
+    recorder = object()
+
+    async def remove_provider(provider):
+        assert provider is recorder
+        order.append("recorder")
+
+    async def stop():
+        order.append("decoder")
+
+    camera.stream = SimpleNamespace(
+        outputs=lambda: {"recorder": recorder},
+        remove_provider=remove_provider,
+        stop=stop,
+        dynamic_stream_settings=SimpleNamespace(preload_stream=False),
+    )
+    assert await camera.async_stop_activity() is True
+    assert order == ["recorder", "decoder"]
