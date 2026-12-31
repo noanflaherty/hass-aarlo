@@ -100,38 +100,59 @@ async def test_idle_snapshot_does_not_start_stream(camera):
 
 
 @pytest.mark.asyncio
-async def test_remote_snapshot_stream_waits_for_completion(camera):
+async def test_stream_starts_during_remote_snapshot(camera):
     camera._remote_users.add("snapshot")
     camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+
+    assert await camera.get_stream() == "rtsps://example.invalid/live"
+    camera._core.be.post.assert_called_once()
+    assert camera.has_local_user("streaming")
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ending_keeps_the_stream_started_during_it(camera):
+    camera._remote_users.add("snapshot")
+    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    await camera.get_stream()
+    await camera._stop_snapshot()
+
+    assert await camera.get_stream() == "rtsps://example.invalid/live"
+    camera._core.be.post.assert_called_once()
+    camera._core.be.notify.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_refused_stream_waits_for_remote_snapshot(camera):
+    camera._remote_users.add("snapshot")
+    camera._core.be.post.side_effect = [None, {"url": "rtsp://example.invalid/live"}]
     camera._core.cfg.remote_snapshot_timeout = 1.0
 
     task = asyncio.create_task(camera.get_stream())
     await asyncio.sleep(0.01)
     assert not task.done()
-    camera._core.be.post.assert_not_called()
+    assert camera._core.be.post.call_count == 1
 
     # Remote snapshot finishes
     await camera._stop_snapshot()
-    result = await task
-    assert result == "rtsps://example.invalid/live"
-    camera._core.be.post.assert_called_once()
+    assert await task == "rtsps://example.invalid/live"
+    assert camera._core.be.post.call_count == 2
 
 
 @pytest.mark.asyncio
-async def test_remote_snapshot_stream_wait_times_out(camera):
+async def test_refused_stream_wait_times_out(camera):
     camera._remote_users.add("snapshot")
-    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    camera._core.be.post.return_value = None
     camera._core.cfg.remote_snapshot_timeout = 0.05
 
-    result = await camera.get_stream()
-    assert result is None
-    camera._core.be.post.assert_not_called()
+    assert await camera.get_stream() is None
+    camera._core.be.post.assert_called_once()
+    assert not camera.has_local_user("streaming")
 
 
 @pytest.mark.asyncio
 async def test_local_snapshot_request_during_remote_wait_aborts_stream(camera):
     camera._remote_users.add("snapshot")
-    camera._core.be.post.return_value = {"url": "rtsp://example.invalid/live"}
+    camera._core.be.post.return_value = None
     camera._core.cfg.remote_snapshot_timeout = 1.0
 
     task = asyncio.create_task(camera.get_stream())
@@ -142,9 +163,8 @@ async def test_local_snapshot_request_during_remote_wait_aborts_stream(camera):
     camera._user_requests.add("snapshot")
     camera._stream_state_event.set()
 
-    result = await task
-    assert result is None
-    camera._core.be.post.assert_not_called()
+    assert await task is None
+    camera._core.be.post.assert_called_once()
 
 
 @pytest.mark.asyncio

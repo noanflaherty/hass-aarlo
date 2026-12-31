@@ -368,13 +368,18 @@ class ArloCamera(ArloChildDevice):
         self._stream_url = stream_url
         return stream_url
 
+    @property
+    def _is_taking_remote_idle_snapshot(self):
+        """Returns `True` if the only activity is a snapshot we didn't ask for."""
+        return (
+            self.is_taking_idle_snapshot
+            and self.has_remote_user("snapshot")
+            and not self.has_user_request("snapshot")
+        )
+
     async def _wait_for_remote_snapshot(self, timeout: float = DEFAULT_REMOTE_SNAPSHOT_TIMEOUT) -> None:
         async def _wait_loop() -> None:
-            while (
-                self.is_taking_idle_snapshot
-                and self.has_remote_user("snapshot")
-                and not self.has_user_request("snapshot")
-            ):
+            while self._is_taking_remote_idle_snapshot:
                 self._stream_state_event.clear()
                 await self._stream_state_event.wait()
 
@@ -394,6 +399,14 @@ class ArloCamera(ArloChildDevice):
             self._dump_activities("_start_stream")
             return self._stream_url
 
+        # Arlo takes a snapshot when it sees motion, and can report it as running
+        # long after the motion has ended. Ask for the stream anyway, and wait
+        # for the snapshot only if Arlo turns the request down.
+        if self._is_taking_remote_idle_snapshot:
+            stream_url = await self._request_stream(starting_for, user_agent)
+            if stream_url is not None:
+                return stream_url
+
         # Allow short remote motion snapshots to finish.
         timeout = getattr(self._core.cfg, "remote_snapshot_timeout", DEFAULT_REMOTE_SNAPSHOT_TIMEOUT)
         try:
@@ -403,9 +416,7 @@ class ArloCamera(ArloChildDevice):
 
         if (
             timeout_val > 0
-            and self.is_taking_idle_snapshot
-            and self.has_remote_user("snapshot")
-            and not self.has_user_request("snapshot")
+            and self._is_taking_remote_idle_snapshot
         ):
             self.debug("waiting for remote snapshot to complete")
             await self._wait_for_remote_snapshot(timeout_val)
@@ -413,6 +424,10 @@ class ArloCamera(ArloChildDevice):
         # We can't start a stream if we are doing a straight snapshot.
         if self.is_taking_idle_snapshot:
             return None
+        return await self._request_stream(starting_for, user_agent)
+
+    async def _request_stream(self, starting_for, user_agent=None):
+        """Ask Arlo to start a user stream. Call with the stream lock held."""
         self._local_users.add(starting_for)
         self._dump_activities("_start_stream2")
 
