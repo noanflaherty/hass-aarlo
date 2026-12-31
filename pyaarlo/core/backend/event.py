@@ -26,6 +26,9 @@ EventHandler: TypeAlias = Callable[[dict[str, Any]], Any]
 ConnectHandler: TypeAlias = Callable[[], dict[str, Any]]
 ReconnectHandler: TypeAlias = Callable[[], Any]
 
+# How long to wait before asking for the device list again after it failed.
+DEVICE_LIST_RETRY_SECONDS = 60
+
 
 class _EventState(IntEnum):
     STARTING = 0
@@ -46,6 +49,10 @@ class _EventSession:
         self.event_handler: EventHandler = event_handler
         self.connect_handler: ConnectHandler = connect_handler
         self.reconnect_handler: ReconnectHandler = reconnect_handler
+
+        # MQTT device topics from the last good device list. They live here
+        # because ArloEvent builds a new _MQTT for every login.
+        self.device_topics: list[tuple[str, int]] = []
 
         # Capture the loop we are running in
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -92,8 +99,8 @@ class _EventSession:
             try:
                 return future.result(timeout=30)
             except Exception as e:
-                self.log.error(f"event: connect handler failed: {str(e)}")
-                return {"devices": []}
+                self.log.error(f"event: connect handler failed: {type(e).__name__} {str(e)}")
+                return {"devices": None}
         else:
             return self.connect_handler()
 
@@ -130,6 +137,7 @@ class _MQTT:
         self._client_id: str | None = None
         self._stop_event: asyncio.Event | None = None
         self._reconnect_attempts: int = 0
+        self._retrying: bool = False
 
     def _debug(self, msg: str) -> None:
         self._session.log.debug(f"{msg}")
@@ -137,16 +145,55 @@ class _MQTT:
     def _vdebug(self, msg: str) -> None:
         self._session.log.vdebug(f"{msg}")
 
-    def _subscribe_devices(self, devices: list[dict[str, Any]]) -> None:
-        topics: set[tuple[str, int]] = set()
-        for device in devices:
-            for topic in device.get("allowedMqttTopics", []):
-                topics.add((topic, 0))
+    def _subscribe_devices(self, devices: list[dict[str, Any]] | None) -> bool:
+        """Subscribe to the device topics.
 
-        sorted_topics = sorted(list(topics))
-        self._debug("topics=\n{}".format(pprint.pformat(sorted_topics)))
-        if self._client and sorted_topics:
-            _ = self._client.subscribe(sorted_topics)
+        `devices` is None when Arlo didn't answer, which is likely right after
+        an outage. Use the last known topics then, so events keep arriving.
+
+        :return: False if the device list has to be asked for again.
+        """
+        if devices is not None:
+            topics: set[tuple[str, int]] = set()
+            for device in devices:
+                for topic in device.get("allowedMqttTopics") or []:
+                    topics.add((topic, 0))
+            self._session.device_topics = sorted(topics)
+        else:
+            self._session.log.warning(
+                f"mqtt: no device list, using {len(self._session.device_topics)} known topics"
+            )
+
+        topic_list = self._session.device_topics
+        self._debug("topics=\n{}".format(pprint.pformat(topic_list)))
+        if self._client and topic_list:
+            _ = self._client.subscribe(topic_list)
+        return devices is not None
+
+    def _retry_devices(self, client: mqtt.Client) -> None:
+        """Keep asking for the device list until Arlo answers."""
+        if self._session.loop is not None and not self._retrying:
+            self._retrying = True
+            _ = asyncio.run_coroutine_threadsafe(self._async_retry_devices(client), self._session.loop)
+
+    async def _async_retry_devices(self, client: mqtt.Client) -> None:
+        try:
+            while True:
+                await asyncio.sleep(DEVICE_LIST_RETRY_SECONDS)
+                if client is not self._client or self._stop_event is None or self._stop_event.is_set():
+                    return
+                if not client.is_connected():
+                    continue
+                try:
+                    devices = (await self._session._async_connect_handler()).get("devices")
+                except Exception as e:
+                    self._debug(f"device list retry failed: {type(e).__name__} {str(e)}")
+                    continue
+                if devices is not None:
+                    _ = self._subscribe_devices(devices)
+                    return
+        finally:
+            self._retrying = False
 
     def _subscribe_basic(self) -> None:
         # Make sure we are listening to user events and individual device events.
@@ -163,8 +210,8 @@ class _MQTT:
             self._reconnect_attempts = 0
             connect_result = self._session.dispatch_connect()
             self._subscribe_basic()
-            if "devices" in connect_result:
-                self._subscribe_devices(connect_result["devices"])
+            if "devices" in connect_result and not self._subscribe_devices(connect_result["devices"]):
+                self._retry_devices(_client)
         else:
             self._session.log.warning(f"mqtt: connection rejected with code {rc}")
             if self._client:

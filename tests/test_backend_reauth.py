@@ -511,3 +511,57 @@ async def test_session_save_and_cookies_create_parent_directory(tmp_path):
     assert nested_dir.exists()
     assert (nested_dir / "test_user.session").exists()
     assert (nested_dir / "test_user.cookies").exists()
+
+
+def _mqtt_after_connect(*results):
+    from pyaarlo.core.backend.event import _MQTT
+    session = MagicMock()
+    session.device_topics = []
+    session.dispatch_connect.side_effect = [{"devices": result} for result in results]
+    mqtt_dev = _MQTT(session)
+    mqtt_dev._client = MagicMock()
+    mqtt_dev._retry_devices = MagicMock()
+    for _ in results:
+        mqtt_dev._client.subscribe.reset_mock()
+        mqtt_dev._on_connect(mqtt_dev._client, None, {}, 0)
+    return mqtt_dev
+
+
+def test_mqtt_reconnect_without_device_list_keeps_known_topics():
+    devices = [{"allowedMqttTopics": ["d/one/out/#"]}, {"allowedMqttTopics": None}]
+    mqtt_dev = _mqtt_after_connect(devices, None)
+    mqtt_dev._client.subscribe.assert_called_with([("d/one/out/#", 0)])
+    mqtt_dev._retry_devices.assert_called_once()
+
+
+def test_mqtt_first_connect_without_device_list_asks_again():
+    mqtt_dev = _mqtt_after_connect(None)
+    assert mqtt_dev._client.subscribe.call_count == 1  # user events only
+    mqtt_dev._retry_devices.assert_called_once()
+
+
+def test_mqtt_device_list_replaces_known_topics():
+    mqtt_dev = _mqtt_after_connect(
+        [{"allowedMqttTopics": ["d/old/#"]}], [{"allowedMqttTopics": ["d/new/#"]}]
+    )
+    mqtt_dev._client.subscribe.assert_called_with([("d/new/#", 0)])
+    mqtt_dev._retry_devices.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mqtt_retry_subscribes_once_arlo_answers(monkeypatch):
+    import asyncio
+    from pyaarlo.core.backend import event
+    monkeypatch.setattr(event, "DEVICE_LIST_RETRY_SECONDS", 0)
+    session = MagicMock()
+    session.device_topics = []
+    session._async_connect_handler = AsyncMock(side_effect=[
+        {"devices": None}, TimeoutError(), {"devices": [{"allowedMqttTopics": ["d/one/#"]}]},
+    ])
+    mqtt_dev = event._MQTT(session)
+    mqtt_dev._client = MagicMock()
+    mqtt_dev._stop_event = asyncio.Event()
+    mqtt_dev._retrying = True
+    await asyncio.wait_for(mqtt_dev._async_retry_devices(mqtt_dev._client), 2)
+    mqtt_dev._client.subscribe.assert_called_once_with([("d/one/#", 0)])
+    assert mqtt_dev._retrying is False
