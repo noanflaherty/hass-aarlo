@@ -513,9 +513,20 @@ class ArloCam(Camera):
             if self.stream:
                 _LOGGER.debug("clearing out stream variable")
                 asyncio.run_coroutine_threadsafe(
-                    self.stream.stop(), self.hass.loop
+                    self._async_finish_stream(self.stream), self.hass.loop
                 )
                 self.stream = None
+
+    async def _async_finish_stream(self, stream) -> None:
+        """Stop a stream, closing the file of a camera.record in progress.
+
+        Stream.stop() drops its outputs without telling them, so the recorder
+        has to be removed first.
+        """
+        recorder = stream.outputs().get(RECORDER_PROVIDER)
+        if recorder is not None:
+            await stream.remove_provider(recorder)
+        await stream.stop()
 
     @property
     def device_id(self):
@@ -828,12 +839,7 @@ class ArloCam(Camera):
                     # Stop this worker even when preloading is enabled. This
                     # changes the discarded stream, not saved camera options.
                     stream.dynamic_stream_settings.preload_stream = False
-                    # Stream.stop() drops its outputs without telling them, so
-                    # a camera.record in progress would never close its file.
-                    recorder = stream.outputs().get(RECORDER_PROVIDER)
-                    if recorder is not None:
-                        await stream.remove_provider(recorder)
-                    await stream.stop()
+                    await self._async_finish_stream(stream)
                     if self.stream is stream:
                         self.stream = None
             finally:

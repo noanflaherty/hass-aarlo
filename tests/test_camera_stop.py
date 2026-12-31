@@ -165,3 +165,28 @@ async def test_explicit_stop_finishes_a_recording_first(camera):
     )
     assert await camera.async_stop_activity() is True
     assert order == ["recorder", "decoder"]
+
+
+@pytest.mark.asyncio
+async def test_camera_going_idle_finishes_a_recording_first(camera):
+    # Arlo can end the stream itself, and the clip so far is still wanted.
+    order = []
+    recorder = object()
+
+    async def remove_provider(provider):
+        assert provider is recorder
+        order.append("recorder")
+
+    async def stop():
+        order.append("decoder")
+
+    camera.hass.loop = asyncio.get_running_loop()
+    camera.stream = SimpleNamespace(
+        outputs=lambda: {"recorder": recorder},
+        remove_provider=remove_provider,
+        stop=stop,
+    )
+    camera.clear_stream()
+    assert camera.stream is None
+    await asyncio.sleep(0.01)
+    assert order == ["recorder", "decoder"]
